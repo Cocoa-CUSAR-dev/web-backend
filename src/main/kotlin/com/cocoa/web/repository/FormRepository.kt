@@ -5,13 +5,16 @@ import com.cocoa.generated.form.Tables.QUESTION
 import com.cocoa.generated.form.Tables.SECTION
 import com.cocoa.generated.form.Tables.TASK
 import com.cocoa.generated.form.Tables.TASK_FORM
+import com.cocoa.generated.form.Tables.TASK_RECURRENCE
 import com.cocoa.web.base.BaseRepository
 import com.cocoa.web.model.Form
 import com.cocoa.web.model.Question
+import com.cocoa.web.model.Recurrence
 import com.cocoa.web.model.Section
 import org.jooq.DSLContext
 import org.jooq.Record
 import org.jooq.impl.DSL
+import org.slf4j.LoggerFactory
 import org.springframework.stereotype.Repository
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -19,7 +22,10 @@ import java.util.concurrent.ConcurrentHashMap
 @Repository
 class FormRepository(
     dsl: DSLContext,
+    private val handlerRegistryRepository: HandlerRegistryRepository,
 ) : BaseRepository(dsl) {
+    private val logger = LoggerFactory.getLogger(this::class.java)
+
     fun findByFormId(formId: UUID): Form.Entity? {
         val formRecord =
             dsl.selectFrom(TASK_FORM)
@@ -78,7 +84,11 @@ class FormRepository(
     // in one transaction, so a form with sections but no questions (or vice
     // versa) can never be left half-created by a failed request partway
     // through. See docs/bugs/dynamic-form-proposal.md, Part 2.
-    fun createForm(request: Form.Request.Create): UUID {
+    fun createForm(
+        request: Form.Request.Create,
+        createdBy: UUID,
+        assigneeIds: List<UUID> = emptyList(),
+    ): UUID {
         return dsl.transactionResult { config ->
             val transactionDsl = DSL.using(config)
 
@@ -128,6 +138,44 @@ class FormRepository(
                         .set(QUESTION.DEFAULT_VALUE, question.defaultValue)
                         .execute()
                 }
+            }
+
+            // US4-4: who the task is for. The rules are kept on the task and the
+            // people they name are assigned now -- same transaction, so a task
+            // is never visible to everyone for a moment before it is restricted.
+            if (request.recipients.isNotEmpty()) {
+                TaskAssignments.saveRecipients(transactionDsl, taskId, request.recipients)
+                TaskAssignments.assign(transactionDsl, taskId, assigneeIds)
+            }
+
+            // US4-4: this task is round #1 of a repeating task. The recurrence
+            // points at it as its template and it points back at the recurrence
+            // for its first day, which is what keeps the job from copying it twice.
+            request.recurrence?.let { recurrence ->
+                val startDate = request.openAt.toLocalDate()
+                val weekdays: Array<Short>? =
+                    if (recurrence.frequency == Recurrence.Frequency.WEEKLY) {
+                        recurrence.weekdays.orEmpty().distinct().sorted().map { it.toShort() }.toTypedArray()
+                    } else {
+                        null
+                    }
+                val recurrenceId =
+                    transactionDsl.insertInto(TASK_RECURRENCE)
+                        .set(TASK_RECURRENCE.TEMPLATE_TASK_ID, taskId)
+                        .set(TASK_RECURRENCE.FREQUENCY, recurrence.frequency.name)
+                        .set(TASK_RECURRENCE.WEEKDAYS, weekdays)
+                        .set(TASK_RECURRENCE.START_DATE, startDate)
+                        .set(TASK_RECURRENCE.UNTIL_DATE, recurrence.untilDate)
+                        .set(TASK_RECURRENCE.CREATED_BY, createdBy)
+                        .returning(TASK_RECURRENCE.RECURRENCE_ID)
+                        .fetchOne()?.get(TASK_RECURRENCE.RECURRENCE_ID)
+                        ?: throw IllegalStateException("Recurrence creation failed")
+
+                transactionDsl.update(TASK)
+                    .set(TASK.RECURRENCE_ID, recurrenceId)
+                    .set(TASK.PERIOD_DATE, startDate)
+                    .where(TASK.TASK_ID.eq(taskId))
+                    .execute()
             }
 
             return@transactionResult formId
@@ -303,9 +351,20 @@ class FormRepository(
                 .map { it.get(QUESTION.FIELD_NAME) }
                 .distinct()
 
+        // US2-13: one field whose choices can't be loaded (an OPTION question
+        // on a field with no ref table -- the builder used to allow it) used to
+        // throw straight out of here, so the WHOLE form failed to load for the
+        // app, the chatbot and LIFF alike. Isolated per field now: that one
+        // question gets no choices and an error in the log, every other
+        // question loads normally.
         val choicesMap =
             optionFieldNames.associateWith { fieldName ->
-                fetchRefChoices(fieldName)
+                try {
+                    fetchRefChoices(fieldName)
+                } catch (e: Exception) {
+                    logger.error("could not load choices for OPTION field '$fieldName' -- returning none", e)
+                    emptyList()
+                }
             }
 
         return records
@@ -371,6 +430,31 @@ class FormRepository(
 
         val idCol = DSL.field(DSL.name("ref", table, idField))
         val nameCol = DSL.field(DSL.name("ref", table, nameField))
+
+        // US2-13: a dependent field (form.field_dependency, e.g. plot_id ->
+        // farm_id) also returns each choice's parent key, so every client can
+        // filter locally by the answer to the parent question. The parent key
+        // comes from the dependency's link_table, joined on the child id --
+        // NOT from the ref table: ref.plot_constant has no farm_id of its own
+        // (it's a synced copy of agriculture.plot, sharing plot_id). LEFT JOIN
+        // so a choice with no link row still appears, just unfilterable.
+        val dependency = handlerRegistryRepository.dependencyFor(fieldName)
+        if (dependency != null) {
+            val (linkSchema, linkTable) = dependency.linkTable.split(".", limit = 2)
+            val parentCol = DSL.field(DSL.name("link", dependency.linkColumn))
+            return dsl.select(idCol, nameCol, parentCol)
+                .from(DSL.table(DSL.name("ref", table)))
+                .leftJoin(DSL.table(DSL.name(linkSchema, linkTable)).`as`("link"))
+                .on(DSL.field(DSL.name("link", dependency.childField)).eq(idCol))
+                .fetch { record ->
+                    Question.Choice(
+                        id = record.get(idCol).toString(),
+                        name = record.get(nameCol).toString(),
+                        parentId = record.get(parentCol)?.toString(),
+                    )
+                }
+        }
+
         return dsl.select(idCol, nameCol)
             .from(DSL.table(DSL.name("ref", table)))
             .fetch { record -> Question.Choice(id = record.get(idCol).toString(), name = record.get(nameCol).toString()) }
@@ -474,6 +558,7 @@ class FormRepository(
                     null
                 },
             validationRule = this.get(FIELD_VALIDATION_RULE.VALIDATION_RULE),
+            dependsOn = fieldName?.let { handlerRegistryRepository.dependencyFor(it)?.parentField },
         )
     }
 
