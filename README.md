@@ -1,5 +1,8 @@
 # Cocoa Web Backend (Kotlin)
 
+> [!IMPORTANT]
+> **Retired.** The Kotlin web backend has been replaced by **[backend-hub](https://github.com/Cocoa-CUSAR-dev/backend-hub)**. The researcher web app now calls backend-hub (`/api/v1/...`); every endpoint here was ported to it, and nothing calls this service any more. See [docs-and-plan#257](https://github.com/Cocoa-CUSAR-dev/docs-and-plan/issues/257) (the migration) and [#267](https://github.com/Cocoa-CUSAR-dev/docs-and-plan/issues/267) (the shutdown). This repo is kept read-only for reference; make changes in backend-hub.
+
 Researcher-facing backend API for the **Cocoa Supply Chain Databank** (Is Thai Cacao). Serves the Next.js researcher web app: auth, researcher/form/task management, analytics (incl. spatial), and Excel data exports.
 
 ---
